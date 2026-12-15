@@ -4,7 +4,7 @@ use anyhow::{Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{fmt, time::Duration};
-pub const MODEL: &str = "gemini-3.5-transcribe-live";
+pub const MODEL: &str = "gemini-transcribe-live-1";
 pub const RATE: u32 = 16000;
 pub const SETTLE: Duration = Duration::from_millis(500);
 pub const FINAL_TIMEOUT: Duration = Duration::from_secs(10);
