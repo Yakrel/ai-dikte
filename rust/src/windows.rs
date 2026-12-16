@@ -1494,8 +1494,7 @@ mod tests {
 
     #[test]
     fn parse_sha256_text_accepts_valid_and_rejects_malformed() {
-        let valid =
-            "740C3696E0868E8C684A27B2614C1D01D998715DA9F50E6F9723F9A4F9DE0495  ai-dikte-windows.exe\r\n";
+        let valid = "740C3696E0868E8C684A27B2614C1D01D998715DA9F50E6F9723F9A4F9DE0495  ai-dikte-windows.exe\r\n";
         assert_eq!(
             parse_sha256_text(valid).unwrap(),
             "740c3696e0868e8c684a27b2614c1d01d998715da9f50e6f9723f9a4f9de0495"

@@ -746,7 +746,10 @@ pub fn run_update(check_only: bool) -> Result<bool> {
             None => println!("UP TO DATE."),
             Some(remote_hash) => {
                 println!("UPDATE AVAILABLE.");
-                println!(" [!] New build available (sha256: {}...).", &remote_hash[..12]);
+                println!(
+                    " [!] New build available (sha256: {}...).",
+                    &remote_hash[..12]
+                );
                 println!("     Run `ai-dikte update` to download and install it.");
             }
         }
@@ -763,7 +766,10 @@ pub fn run_update(check_only: bool) -> Result<bool> {
         }
         Some(remote_hash) => {
             println!("VERIFIED.");
-            println!(" [OK] Latest build verified (sha256: {}...).", &remote_hash[..12]);
+            println!(
+                " [OK] Latest build verified (sha256: {}...).",
+                &remote_hash[..12]
+            );
             println!(" [OK] Replacing installed executable and restarting background service...");
             Ok(true)
         }

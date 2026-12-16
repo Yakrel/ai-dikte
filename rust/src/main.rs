@@ -97,7 +97,10 @@ fn run() -> Result<()> {
     }
 
     #[cfg(windows)]
-    let headless = matches!(args.command, Some(Command::Daemon | Command::ApplyUpdate { .. }));
+    let headless = matches!(
+        args.command,
+        Some(Command::Daemon | Command::ApplyUpdate { .. })
+    );
     #[cfg(not(windows))]
     let headless = matches!(args.command, Some(Command::Daemon));
     if !headless {
