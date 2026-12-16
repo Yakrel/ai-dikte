@@ -1142,8 +1142,10 @@ fn fetch_remote_sha256() -> Result<String> {
     let script = format!(
         "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
          $ProgressPreference = 'SilentlyContinue'; \
-         (Invoke-WebRequest -UseBasicParsing -TimeoutSec 15 \
-         -Headers @{{'User-Agent'='ai-dikte-updater'}} -Uri '{RELEASE_SHA256_URL}').Content"
+         $r = Invoke-WebRequest -UseBasicParsing -TimeoutSec 15 \
+         -Headers @{{'User-Agent'='ai-dikte-updater'}} -Uri '{RELEASE_SHA256_URL}'; \
+         if ($r.Content -is [byte[]]) {{ [Text.Encoding]::UTF8.GetString($r.Content) }} \
+         else {{ [string]$r.Content }}"
     );
     let output = ProcessCommand::new("powershell.exe")
         .args([
