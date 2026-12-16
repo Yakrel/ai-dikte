@@ -515,11 +515,12 @@ pub fn menu() -> Result<()> {
             } else {
                 println!(" [6] Install / Update to System (%LOCALAPPDATA%\\Programs\\AI-Dikte)");
             }
+            println!(" [7] Check for Updates (GitHub latest)");
         }
         println!(" [0] Exit");
         println!("-----------------------------------------------------");
         #[cfg(windows)]
-        print!(" Choice [0-6]: ");
+        print!(" Choice [0-7]: ");
         #[cfg(not(windows))]
         print!(" Choice [0-5]: ");
         io::stdout().flush()?;
@@ -536,12 +537,18 @@ pub fn menu() -> Result<()> {
             "5" => toggle_daemon(running)?,
             #[cfg(windows)]
             "6" => repair_installation()?,
+            #[cfg(windows)]
+            "7" => {
+                if run_update(false)? {
+                    break;
+                }
+            }
             "0" => {
                 println!("\n Exiting AI Dikte menu.");
                 break;
             }
             #[cfg(windows)]
-            _ => println!(" [!] Invalid choice! Please enter a number between 0 and 6."),
+            _ => println!(" [!] Invalid choice! Please enter a number between 0 and 7."),
             #[cfg(not(windows))]
             _ => println!(" [!] Invalid choice! Please enter a number between 0 and 5."),
         }
@@ -728,6 +735,39 @@ pub fn repair_installation() -> Result<()> {
         " [OK] Command launcher (`ai-dikte`), user PATH, sign-in startup, and background service are ready."
     );
     Ok(())
+}
+
+#[cfg(windows)]
+pub fn run_update(check_only: bool) -> Result<bool> {
+    if check_only {
+        print!("\n -> Checking GitHub latest release... ");
+        io::stdout().flush()?;
+        match crate::windows::check_for_update()? {
+            None => println!("UP TO DATE."),
+            Some(remote_hash) => {
+                println!("UPDATE AVAILABLE.");
+                println!(" [!] New build available (sha256: {}...).", &remote_hash[..12]);
+                println!("     Run `ai-dikte update` to download and install it.");
+            }
+        }
+        return Ok(false);
+    }
+
+    print!("\n -> Checking GitHub latest release and downloading if newer... ");
+    io::stdout().flush()?;
+    match crate::windows::update_now()? {
+        None => {
+            println!("UP TO DATE.");
+            println!(" [OK] You are already running the latest build.");
+            Ok(false)
+        }
+        Some(remote_hash) => {
+            println!("VERIFIED.");
+            println!(" [OK] Latest build verified (sha256: {}...).", &remote_hash[..12]);
+            println!(" [OK] Replacing installed executable and restarting background service...");
+            Ok(true)
+        }
+    }
 }
 
 pub fn mask_key(key: &str) -> String {
