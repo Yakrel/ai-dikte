@@ -4,8 +4,16 @@ use crate::controller::{self, Command};
 use anyhow::{Context, Result, bail};
 use std::{
     cell::Cell,
+    io::Read,
+    os::windows::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{Command as ProcessCommand, Stdio},
     ptr::{null, null_mut},
-    sync::{Mutex, OnceLock},
+    sync::{
+        Arc, Condvar, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::mpsc;
 use windows_sys::Win32::{
@@ -16,16 +24,25 @@ use windows_sys::Win32::{
         LibraryLoader::GetModuleHandleW,
         Registry::*,
         Threading::{
-            CreateEventW, CreateMutexW, INFINITE, OpenEventW, OpenMutexW, ResetEvent, SetEvent,
-            WaitForSingleObject,
+            CREATE_NO_WINDOW, CreateEventW, CreateMutexW, INFINITE, OpenEventW, OpenMutexW,
+            OpenProcess, ResetEvent, SetEvent, WaitForSingleObject,
         },
     },
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
 const STATUS_MESSAGE: u32 = WM_APP + 2;
+const RELEASE_SHA256_URL: &str =
+    "https://github.com/Yakrel/ai-dikte/releases/download/latest/ai-dikte-windows.exe.sha256";
+const RELEASE_EXE_URL: &str =
+    "https://github.com/Yakrel/ai-dikte/releases/download/latest/ai-dikte-windows.exe";
+const UPDATE_DIR_PREFIX: &str = "ai-dikte-update-";
+const UPDATE_INITIAL_DELAY_SECS: u64 = 30;
+const UPDATE_CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
+
 static COMMANDS: OnceLock<mpsc::Sender<Command>> = OnceLock::new();
 static OSD_STATE: Mutex<(u32, String)> = Mutex::new((0x00A1E3A6, String::new()));
+static DAEMON_BUSY: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static OSD_HWND: Cell<HWND> = const { Cell::new(null_mut()) };
@@ -404,9 +421,12 @@ pub fn daemon() -> Result<()> {
         }
 
         let window_id = hwnd as usize;
+        cleanup_stale_update_dirs();
         let runtime = tokio::runtime::Runtime::new()?;
         let worker = std::thread::spawn(move || {
             runtime.block_on(controller::run(rx, move |message| {
+                let busy = message.starts_with("Recording") || message.starts_with("Finishing");
+                DAEMON_BUSY.store(busy, Ordering::SeqCst);
                 let (dot_color, display_text, auto_hide_ms) = if message.starts_with("Recording") {
                     (0x00A88BF3, "Listening...".to_string(), None)
                 } else if message.starts_with("Finishing") {
@@ -436,6 +456,14 @@ pub fn daemon() -> Result<()> {
             }
         });
 
+        let updater_stop = Arc::new((Mutex::new(false), Condvar::new()));
+        if should_auto_update() {
+            let stop_signal = Arc::clone(&updater_stop);
+            std::thread::spawn(move || {
+                run_auto_update_loop(stop_signal, window_id);
+            });
+        }
+
         let mut message: MSG = std::mem::zeroed();
         let loop_result = if SetEvent(resources.ready_event) == 0 {
             Err(anyhow::anyhow!("Cannot signal daemon readiness"))
@@ -455,6 +483,13 @@ pub fn daemon() -> Result<()> {
                 DispatchMessageW(&message);
             }
         };
+        {
+            let (lock, cvar) = &*updater_stop;
+            if let Ok(mut stopped) = lock.lock() {
+                *stopped = true;
+                cvar.notify_all();
+            }
+        }
         ResetEvent(resources.ready_event);
         // Wake and join the waiter before closing the handle it is waiting on.
         SetEvent(stop_event);
@@ -629,17 +664,16 @@ pub fn running() -> Result<bool> {
 }
 
 pub fn ensure_background() -> Result<()> {
-    use std::{os::windows::process::CommandExt, process::Stdio, time::Duration};
     let mut child = if running()? {
         None
     } else {
         Some(
-            std::process::Command::new(preferred_daemon_exe()?)
+            ProcessCommand::new(preferred_daemon_exe()?)
                 .arg("daemon")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+                .creation_flags(CREATE_NO_WINDOW)
                 .spawn()
                 .context("Cannot start background app")?,
         )
@@ -887,6 +921,459 @@ pub fn install_or_repair() -> Result<std::path::PathBuf> {
     Ok(target_exe)
 }
 
+fn should_auto_update() -> bool {
+    if std::env::var_os("AI_DIKTE_NO_AUTO_UPDATE").is_some() {
+        return false;
+    }
+    is_running_from_installed_path().unwrap_or(false)
+}
+
+fn wait_or_stop(stop: &Arc<(Mutex<bool>, Condvar)>, duration: Duration) -> bool {
+    let (lock, cvar) = &**stop;
+    let Ok(guard) = lock.lock() else {
+        return true;
+    };
+    if *guard {
+        return true;
+    }
+    let Ok((guard, _)) = cvar.wait_timeout(guard, duration) else {
+        return true;
+    };
+    *guard
+}
+
+fn run_auto_update_loop(stop: Arc<(Mutex<bool>, Condvar)>, window_id: usize) {
+    if wait_or_stop(&stop, Duration::from_secs(UPDATE_INITIAL_DELAY_SECS)) {
+        return;
+    }
+    cleanup_stale_update_dirs();
+    loop {
+        if let Ok(Some((staged, _remote_hash))) = stage_update_if_available() {
+            while DAEMON_BUSY.load(Ordering::SeqCst) {
+                if wait_or_stop(&stop, Duration::from_millis(500)) {
+                    remove_staged_update(&staged);
+                    return;
+                }
+            }
+            if wait_or_stop(&stop, Duration::ZERO) {
+                remove_staged_update(&staged);
+                return;
+            }
+            let _ = crate::diagnostics::append(
+                "Update available; replacing executable and restarting daemon",
+            );
+            if let Err(err) = spawn_apply_update(&staged) {
+                remove_staged_update(&staged);
+                let msg = format!("Error: Auto-update launch failed: {err:#}");
+                let _ = crate::diagnostics::append(&msg);
+            } else {
+                unsafe {
+                    PostMessageW(window_id as HWND, WM_CLOSE, 0, 0);
+                }
+                return;
+            }
+        }
+        if wait_or_stop(&stop, Duration::from_secs(UPDATE_CHECK_INTERVAL_SECS)) {
+            return;
+        }
+    }
+}
+
+fn parse_sha256_text(text: &str) -> Result<String> {
+    let trimmed = text.trim();
+    let token = trimmed.split_whitespace().next().unwrap_or("");
+    if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("Malformed SHA-256 checksum from release");
+    }
+    Ok(token.to_ascii_lowercase())
+}
+
+#[cfg(test)]
+fn sha256_bytes(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finalize_hex()
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("Cannot open {} for SHA-256", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buf)
+            .with_context(|| format!("Cannot read {} for SHA-256", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    Ok(hasher.finalize_hex())
+}
+
+struct Sha256 {
+    state: [u32; 8],
+    buffer: [u8; 64],
+    buffer_len: usize,
+    total_len: u64,
+}
+
+impl Sha256 {
+    const H: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            state: Self::H,
+            buffer: [0u8; 64],
+            buffer_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn update(&mut self, mut input: &[u8]) {
+        self.total_len += input.len() as u64;
+        if self.buffer_len > 0 {
+            let need = 64 - self.buffer_len;
+            if input.len() < need {
+                self.buffer[self.buffer_len..self.buffer_len + input.len()].copy_from_slice(input);
+                self.buffer_len += input.len();
+                return;
+            }
+            self.buffer[self.buffer_len..64].copy_from_slice(&input[..need]);
+            let block = self.buffer;
+            self.compress(&block);
+            self.buffer_len = 0;
+            input = &input[need..];
+        }
+        while input.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&input[..64]);
+            self.compress(&block);
+            input = &input[64..];
+        }
+        if !input.is_empty() {
+            self.buffer[..input.len()].copy_from_slice(input);
+            self.buffer_len = input.len();
+        }
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for (i, &chunk) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(chunk);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
+        for (&k, &word) in Self::K.iter().zip(w.iter()) {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(k)
+                .wrapping_add(word);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (slot, delta) in self.state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+
+    fn finalize_hex(mut self) -> String {
+        let bit_len = self.total_len * 8;
+        self.update(&[0x80]);
+        let zero_pad = if self.buffer_len <= 56 {
+            56 - self.buffer_len
+        } else {
+            120 - self.buffer_len
+        };
+        let zeros = [0u8; 64];
+        let mut remaining = zero_pad;
+        while remaining > 0 {
+            let step = remaining.min(64);
+            self.update(&zeros[..step]);
+            remaining -= step;
+        }
+        self.update(&bit_len.to_be_bytes());
+        let mut hex = String::with_capacity(64);
+        for word in self.state {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{word:08x}");
+        }
+        hex
+    }
+}
+
+fn fetch_remote_sha256() -> Result<String> {
+    let script = format!(
+        "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+         $ProgressPreference = 'SilentlyContinue'; \
+         $r = Invoke-WebRequest -UseBasicParsing -TimeoutSec 15 \
+         -Headers @{{'User-Agent'='ai-dikte-updater'}} -Uri '{RELEASE_SHA256_URL}'; \
+         if ($r.Content -is [byte[]]) {{ [Text.Encoding]::UTF8.GetString($r.Content) }} \
+         else {{ [string]$r.Content }}"
+    );
+    let output = ProcessCommand::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &script,
+        ])
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .context("Cannot launch PowerShell to check GitHub release")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("Failed to fetch release checksum: {}", stderr.trim());
+    }
+    let body = String::from_utf8_lossy(&output.stdout);
+    parse_sha256_text(&body)
+}
+
+fn download_release_exe(dest: &Path) -> Result<()> {
+    let script = format!(
+        "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+         $ProgressPreference = 'SilentlyContinue'; \
+         Invoke-WebRequest -UseBasicParsing -TimeoutSec 120 \
+         -Headers @{{'User-Agent'='ai-dikte-updater'}} -Uri '{RELEASE_EXE_URL}' \
+         -OutFile $env:AI_DIKTE_UPDATE_OUT; \
+         Unblock-File -LiteralPath $env:AI_DIKTE_UPDATE_OUT -ErrorAction SilentlyContinue"
+    );
+    let output = ProcessCommand::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &script,
+        ])
+        .env("AI_DIKTE_UPDATE_OUT", dest)
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .context("Cannot launch PowerShell to download update")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("Failed to download latest release: {}", stderr.trim());
+    }
+    Ok(())
+}
+
+fn verify_staged_exe(path: &Path, expected_sha256: &str) -> Result<()> {
+    let actual = sha256_file(path)?;
+    if !actual.eq_ignore_ascii_case(expected_sha256) {
+        bail!("Downloaded update SHA-256 mismatch (expected {expected_sha256}, got {actual})");
+    }
+    let status = ProcessCommand::new(path)
+        .arg("--self-test")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .context("Cannot execute downloaded update self-test")?;
+    if !status.success() {
+        bail!("Downloaded update failed --self-test ({status})");
+    }
+    Ok(())
+}
+
+fn remove_staged_update(exe_path: &Path) {
+    if let Some(dir) = exe_path.parent() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+fn cleanup_stale_update_dirs() {
+    let current = std::env::current_exe().ok();
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with(UPDATE_DIR_PREFIX) || !path.is_dir() {
+            continue;
+        }
+        if current.as_ref().is_some_and(|exe| exe.starts_with(&path)) {
+            continue;
+        }
+        let _ = std::fs::remove_dir_all(&path);
+    }
+}
+
+pub fn check_for_update() -> Result<Option<String>> {
+    let remote_hash = fetch_remote_sha256()?;
+    let installed = installed_exe_path()?;
+    if installed.is_file() {
+        let local_hash = sha256_file(&installed)?;
+        if local_hash.eq_ignore_ascii_case(&remote_hash) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(remote_hash))
+}
+
+fn stage_update_if_available() -> Result<Option<(PathBuf, String)>> {
+    let Some(remote_hash) = check_for_update()? else {
+        return Ok(None);
+    };
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let dir_name = format!("{UPDATE_DIR_PREFIX}{}-{stamp}", std::process::id());
+    let stage_dir = std::env::temp_dir().join(dir_name);
+    std::fs::create_dir_all(&stage_dir).context("Cannot create update staging directory")?;
+    let staged_exe = stage_dir.join("ai-dikte-windows.exe");
+    let result = download_release_exe(&staged_exe)
+        .and_then(|()| verify_staged_exe(&staged_exe, &remote_hash));
+    if let Err(err) = result {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        return Err(err);
+    }
+    Ok(Some((staged_exe, remote_hash)))
+}
+
+fn spawn_apply_update(staged_exe: &Path) -> Result<()> {
+    let pid = std::process::id().to_string();
+    ProcessCommand::new(staged_exe)
+        .args(["apply-update", &pid])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .context("Cannot start update applier")?;
+    Ok(())
+}
+
+pub fn update_now() -> Result<Option<String>> {
+    let Some((staged_exe, remote_hash)) = stage_update_if_available()? else {
+        return Ok(None);
+    };
+    if let Err(err) = spawn_apply_update(&staged_exe) {
+        remove_staged_update(&staged_exe);
+        return Err(err);
+    }
+    Ok(Some(remote_hash))
+}
+
+fn wait_for_pid_exit(pid: u32, timeout_ms: u32) {
+    if pid == 0 {
+        return;
+    }
+    unsafe {
+        let handle = OpenProcess(0x00100000, 0, pid);
+        if !handle.is_null() {
+            WaitForSingleObject(handle, timeout_ms);
+            CloseHandle(handle);
+        }
+    }
+}
+
+pub fn apply_update(wait_pid: u32) -> Result<()> {
+    wait_for_pid_exit(wait_pid, 10_000);
+    let result = apply_update_inner();
+    if let Err(err) = &result {
+        let _ = crate::diagnostics::append(&format!("Error: Update apply failed: {err:#}"));
+    }
+    result
+}
+
+fn apply_update_inner() -> Result<()> {
+    let install_dir = installed_dir()?;
+    let target_exe = install_dir.join("ai-dikte.exe");
+    let current_exe = std::env::current_exe().context("Cannot resolve staged executable path")?;
+    if target_exe.exists() && same_path(&current_exe, &target_exe) {
+        bail!("apply-update must be run from a staged executable");
+    }
+
+    if running()? {
+        let _ = stop_daemon();
+    }
+
+    std::fs::create_dir_all(&install_dir).context("Cannot create installation directory")?;
+    let staged_copy = install_dir.join("ai-dikte.exe.new");
+    let backup = install_dir.join("ai-dikte.exe.bak");
+    std::fs::copy(&current_exe, &staged_copy).context("Cannot stage new executable")?;
+    if target_exe.exists() {
+        let _ = std::fs::copy(&target_exe, &backup);
+    }
+
+    let mut last_err = None;
+    for _ in 0..30 {
+        match std::fs::rename(&staged_copy, &target_exe) {
+            Ok(()) => {
+                last_err = None;
+                break;
+            }
+            Err(err) => {
+                last_err = Some(err);
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+    if let Some(err) = last_err {
+        let _ = std::fs::remove_file(&staged_copy);
+        if !target_exe.exists() && backup.exists() {
+            let _ = std::fs::rename(&backup, &target_exe);
+        }
+        return Err(err).context("Cannot replace installed ai-dikte.exe");
+    }
+    let _ = std::fs::remove_file(&backup);
+
+    let bin_dir = write_command_launcher(&install_dir)?;
+    ensure_user_path(&bin_dir, &[install_dir.as_path()])?;
+    set_startup(true)?;
+
+    if crate::diagnostics::check_daemon().is_ok() {
+        ensure_background()?;
+    }
+    let _ = crate::diagnostics::append("Updated AI Dikte to latest build");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -980,5 +1467,42 @@ mod tests {
             merged,
             r"C:\Users\u\AppData\Local\Programs\AI-Dikte\bin;C:\Windows\System32;C:\Tools"
         );
+    }
+
+    #[test]
+    fn sha256_matches_nist_test_vectors() {
+        assert_eq!(
+            sha256_bytes(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_bytes(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_bytes(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn sha256_file_matches_in_memory_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sample.bin");
+        let payload = b"ai-dikte-update-payload-verification";
+        std::fs::write(&file, payload).unwrap();
+        assert_eq!(sha256_file(&file).unwrap(), sha256_bytes(payload));
+    }
+
+    #[test]
+    fn parse_sha256_text_accepts_valid_and_rejects_malformed() {
+        let valid = "740C3696E0868E8C684A27B2614C1D01D998715DA9F50E6F9723F9A4F9DE0495  ai-dikte-windows.exe\r\n";
+        assert_eq!(
+            parse_sha256_text(valid).unwrap(),
+            "740c3696e0868e8c684a27b2614c1d01d998715da9f50e6f9723f9a4f9de0495"
+        );
+        assert!(parse_sha256_text("").is_err());
+        assert!(parse_sha256_text("not-a-hash  ai-dikte-windows.exe").is_err());
+        assert!(parse_sha256_text(&"z".repeat(64)).is_err());
     }
 }

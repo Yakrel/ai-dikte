@@ -49,6 +49,20 @@ enum Command {
     #[cfg(windows)]
     #[command(alias = "install")]
     Repair,
+    /// (Windows) Check for updates and install the latest Windows release
+    #[cfg(windows)]
+    Update {
+        /// Only check whether a newer build is available without installing
+        #[arg(long)]
+        check: bool,
+    },
+    /// Internal helper used by the Windows self-updater
+    #[cfg(windows)]
+    #[command(hide = true)]
+    ApplyUpdate {
+        /// Process ID of the caller to wait for before replacing ai-dikte.exe
+        wait_pid: u32,
+    },
 }
 
 fn main() {
@@ -82,8 +96,14 @@ fn run() -> Result<()> {
         return ai_dikte::diagnostics::self_test();
     }
 
-    let is_daemon = matches!(args.command, Some(Command::Daemon));
-    if !is_daemon {
+    #[cfg(windows)]
+    let headless = matches!(
+        args.command,
+        Some(Command::Daemon | Command::ApplyUpdate { .. })
+    );
+    #[cfg(not(windows))]
+    let headless = matches!(args.command, Some(Command::Daemon));
+    if !headless {
         #[cfg(windows)]
         ai_dikte::windows::ensure_console();
     }
@@ -145,6 +165,10 @@ fn run() -> Result<()> {
         }
         #[cfg(windows)]
         Command::Repair => ui::repair_installation(),
+        #[cfg(windows)]
+        Command::Update { check } => ui::run_update(check).map(|_| ()),
+        #[cfg(windows)]
+        Command::ApplyUpdate { wait_pid } => ai_dikte::windows::apply_update(wait_pid),
         Command::Record => tokio::runtime::Runtime::new()?.block_on(async {
             let config = Config::load(&config::path()?)?;
             let (stop, stopped) = tokio::sync::oneshot::channel();
